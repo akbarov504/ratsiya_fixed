@@ -1,0 +1,553 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>WebRTC + STOMP(SockJS WS) Test</title>
+  <style>
+    body { font-family: Arial; padding: 16px; background: #1a1a2e; color: #eee; }
+    h2, h3 { color: #e94560; }
+    label { font-size: 13px; color: #aaa; }
+    input {
+      width: 100%; margin: 4px 0 10px; padding: 9px 12px;
+      background: #16213e; color: #eee; border: 1px solid #0f3460;
+      border-radius: 6px; box-sizing: border-box; font-size: 14px;
+    }
+    button {
+      width: 100%; margin: 5px 0; padding: 11px;
+      border: none; border-radius: 6px; cursor: pointer;
+      font-size: 15px; font-weight: bold; transition: opacity .2s;
+    }
+    button:hover { opacity: .85; }
+    #btnConnect { background: #0f3460; color: #fff; }
+    #btnCall    { background: #27ae60; color: #fff; }
+    #btnHangup  { background: #e94560; color: #fff; }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    pre {
+      background: #0d0d0d; color: #00ff88; padding: 12px;
+      height: 340px; overflow: auto; border-radius: 8px;
+      font-size: 12px; line-height: 1.5;
+    }
+    .status {
+      display: inline-block; padding: 4px 12px; border-radius: 20px;
+      font-size: 13px; margin-bottom: 10px;
+    }
+    .status.ok  { background: #1e4d2b; color: #27ae60; }
+    .status.err { background: #4d1e1e; color: #e94560; }
+    .status.idle{ background: #2a2a2a; color: #aaa; }
+  </style>
+</head>
+<body>
+  <h2>🎙️ WebRTC Ratsiya — WEB Test</h2>
+  <span id="statusBadge" class="status idle">● Ulanmagan</span>
+
+  <div class="row">
+    <div>
+      <label>Bearer TOKEN</label>
+      <input id="token" placeholder="eyJhbGciOi..." />
+    </div>
+    <div>
+      <label>Truck VIN (toUsername)</label>
+      <input id="vin" placeholder="A678HFL..." />
+    </div>
+  </div>
+
+  <div class="row">
+    <div>
+      <label>MiniPC SESSION_ID (Python logdan olasan)</label>
+      <input id="miniSid" placeholder="masalan: wanptihu" />
+    </div>
+    <div>
+      <label>driverId</label>
+      <input id="driverId" placeholder="11" value="11" />
+    </div>
+  </div>
+
+  <div class="row">
+    <div>
+      <label>fromUsername (WEB)</label>
+      <input id="fromUser" value="admin" />
+    </div>
+    <div>
+      <label>ICE servers JSON</label>
+      <input id="ice" value='["stun:stun.l.google.com:19302"]' />
+    </div>
+  </div>
+
+  <button id="btnConnect">1) WS + STOMP Connect</button>
+  <button id="btnCall">2) START CALL (Mic olish + real OFFER yuborish)</button>
+  <button id="btnHangup">3) HANGUP</button>
+
+  <h3>Log</h3>
+  <pre id="log"></pre>
+
+  <audio id="remoteAudio" autoplay playsinline></audio>
+
+<script>
+const WS_BASE   = "wss://dev-gw.tracksafe365.com/services/glsstream/stream";
+const SEND_DEST = "/app/send/signal";
+const NULL_CHAR = "\x00";
+
+let ws        = null;
+let webSid    = null;
+let connected = false;
+
+let pc          = null;
+let localStream = null;
+let offerSent   = false;
+let pendingIce  = [];   // OFFER ketmaguncha buffer
+let pendingIceFromServer = [];  // ANSWER kelmaguncha server ICE buffer
+let remoteSet = false;
+
+const elLog    = document.getElementById("log");
+const elStatus = document.getElementById("statusBadge");
+
+function log(...args) {
+  const ts = new Date().toLocaleTimeString();
+  const s  = args.map(a => typeof a === "string" ? a : JSON.stringify(a, null, 2)).join(" ");
+  elLog.textContent += `[${ts}] ${s}\n`;
+  elLog.scrollTop = elLog.scrollHeight;
+  console.log(...args);
+}
+
+function setStatus(text, type = "idle") {
+  elStatus.textContent = "● " + text;
+  elStatus.className = "status " + type;
+}
+
+// ── helpers ──────────────────────────────────────────────
+function randInt(min, max) { return Math.floor(Math.random() * (max - min + 1)) + min; }
+function genServerId()     { return String(randInt(0, 999)).padStart(3, "0"); }
+function genSessionId(n=8) {
+  const abc = "abcdefghijklmnopqrstuvwxyz0123456789";
+  return Array.from({length: n}, () => abc[Math.floor(Math.random()*abc.length)]).join("");
+}
+
+// ── STOMP frame builder/parser ────────────────────────────
+function buildFrame(command, headers = {}, body = "") {
+  const lines = [command];
+  for (const [k, v] of Object.entries(headers)) lines.push(`${k}:${v}`);
+  lines.push("");
+  return lines.join("\n") + "\n" + (body || "") + NULL_CHAR;
+}
+
+function parseFrame(raw) {
+  raw = raw.replace(/^\n+/, "");
+  const ni = raw.indexOf(NULL_CHAR);
+  if (ni >= 0) raw = raw.slice(0, ni);
+  const [head, ...rest] = raw.split("\n\n");
+  const body  = rest.join("\n\n");
+  const lines = head.split("\n");
+  const cmd   = (lines[0] || "").trim();
+  const headers = {};
+  for (const line of lines.slice(1)) {
+    const p = line.indexOf(":");
+    if (p > 0) headers[line.slice(0, p).trim()] = line.slice(p + 1).trim();
+  }
+  return { cmd, headers, body };
+}
+
+function sockjsSend(frame) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    log("❌ WS yopiq, frame yuborilmadi");
+    return;
+  }
+  ws.send(JSON.stringify([frame]));
+}
+
+function stompConnect() {
+  const token = document.getElementById("token").value.trim();
+  sockjsSend(buildFrame("CONNECT", {
+    "accept-version": "1.2",
+    "host":           "dev-gw.tracksafe365.com",
+    "Authorization":  `Bearer ${token}`,
+    "heart-beat":     "10000,10000",
+  }));
+  log("STOMP CONNECT yuborildi");
+}
+
+function stompSubscribe(dest, id) {
+  sockjsSend(buildFrame("SUBSCRIBE", { id, destination: dest, ack: "auto" }));
+  log("SUBSCRIBE:", dest);
+}
+
+function stompSendJson(dest, obj) {
+  const body      = JSON.stringify(obj);
+  const bodyBytes = new TextEncoder().encode(body).length;
+  sockjsSend(buildFrame("SEND", {
+    "destination":    dest,
+    "content-type":   "application/json",
+    "content-length": String(bodyBytes),
+  }, body));
+  log("OUT →", obj.data?.type || obj.type, "| bytes:", bodyBytes);
+}
+
+// ── WebRTC ────────────────────────────────────────────────
+async function ensurePC() {
+  if (pc) return;
+
+  const iceRaw = document.getElementById("ice").value.trim();
+  let iceServers;
+  try {
+    iceServers = JSON.parse(iceRaw).map(u => ({ urls: u }));
+  } catch {
+    iceServers = [{ urls: "stun:stun.l.google.com:19302" }];
+  }
+
+  pc = new RTCPeerConnection({ iceServers });
+  log("RTCPeerConnection yaratildi ✅");
+
+  // remote audio
+  pc.ontrack = (ev) => {
+    log("ontrack:", ev.track.kind);
+    if (ev.streams?.[0]) {
+      document.getElementById("remoteAudio").srcObject = ev.streams[0];
+      log("Remote audio stream ulandi 🔊");
+    }
+  };
+
+  pc.onicecandidate = (ev) => {
+    if (!ev.candidate) return;
+
+    const payload = buildIcePayload(ev.candidate);
+
+    if (!offerSent) {
+      pendingIce.push(payload);
+      log("ICE bufferlandi (offer hali ketmagan)");
+      return;
+    }
+    stompSendJson(SEND_DEST, payload);
+    log("ICE_TO_MINIPC yuborildi");
+  };
+
+  pc.oniceconnectionstatechange = () => {
+    log("iceConnectionState =", pc.iceConnectionState);
+  };
+  pc.onconnectionstatechange = () => {
+    log("connectionState =", pc.connectionState);
+    if (pc.connectionState === "connected") setStatus("Ulandi 🎙️", "ok");
+    
+    if (pc.connectionState === "failed") {
+        setStatus("Ulanish uzildi, qayta ulanmoqda...", "err");
+        log("⚠️ Connection failed — qayta ulanmoqda...");
+        
+        try { pc.close(); } catch(e) {}
+        pc = null;
+        localStream = null;
+        offerSent = false;
+        pendingIce = [];
+        pendingIceFromServer = [];
+        remoteSet = false;
+        
+        setTimeout(() => {
+            log("🔄 Qayta ulanish...");
+            startCallSendOffer();
+        }, 2000);
+    }
+  };
+
+  localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+  for (const track of localStream.getTracks()) {
+    pc.addTrack(track, localStream);
+  }
+  log("Mikrofon qo'shildi ✅");
+}
+
+function buildIcePayload(candidate) {
+  const vin      = document.getElementById("vin").value.trim();
+  const miniSid  = document.getElementById("miniSid").value.trim();
+  const fromUser = document.getElementById("fromUser").value.trim();
+  const driverId = Number(document.getElementById("driverId").value || 0);
+
+  return {
+    data: {
+      type:          "ICE_TO_MINIPC",
+      sdp:           null,
+      fromUsername:  fromUser,
+      fromSessionId: webSid,
+      driverId,
+      toUsername:    vin,
+      toSessionId:   miniSid,
+      candidate: {
+        candidate:     candidate.candidate,
+        sdpMid:        candidate.sdpMid,
+        sdpMLineIndex: candidate.sdpMLineIndex,
+      },
+    },
+  };
+}
+
+async function startCallSendOffer() {
+  if (!connected) { log("❌ Avval WS+STOMP ga ulaning"); return; }
+
+  const vin      = document.getElementById("vin").value.trim();
+  const miniSid  = document.getElementById("miniSid").value.trim();
+  const fromUser = document.getElementById("fromUser").value.trim();
+  const driverId = Number(document.getElementById("driverId").value || 0);
+
+  if (!vin)     { log("❌ VIN kiriting"); return; }
+  if (!miniSid) { log("❌ MiniPC Session ID kiriting (Python logdan oling)"); return; }
+
+  // 1. Mic va PC tayyorlaymiz
+  log("Mikrofon so'ralmoqda...");
+  try {
+    await ensurePC();
+  } catch (e) {
+    log("❌ PC/mic xato:", String(e));
+    return;
+  }
+
+  // 2. Real SDP offer yaratamiz
+  let offer;
+  try {
+    offer = await pc.createOffer({ offerToReceiveAudio: true });
+    let sdp = offer.sdp;
+    sdp = sdp.replace(
+      /a=rtpmap:(\d+) opus\/48000\/2/g,
+      (match, pt) => match + "\r\na=fmtp:" + pt + " minptime=10;useinbandfec=1;stereo=0;maxaveragebitrate=32000"
+    );
+    const modifiedOffer = new RTCSessionDescription({ type: offer.type, sdp });
+    await pc.setLocalDescription(modifiedOffer);
+    log("Local SDP offer yaratildi ✅");
+  } catch (e) {
+    log("❌ createOffer xato:", String(e));
+    return;
+  }
+
+  // 3. OFFER yuboramiz
+  const payload = {
+    data: {
+      type:          "OFFER",
+      sdp:           offer.sdp,   // FIX: real SDP, "TEST" emas
+      fromUsername:  fromUser,
+      fromSessionId: webSid,
+      driverId,
+      toUsername:    vin,
+      toSessionId:   miniSid,
+      candidate:     null,
+    },
+  };
+
+  stompSendJson(`/topic/signal/${vin}/${miniSid}`, payload);
+  offerSent = true;
+  log("OFFER yuborildi ✅ (real SDP)");
+
+  // 4. Buffer dagi ICE larni yuboramiz
+  if (pendingIce.length > 0) {
+    log(`Buffer dagi ${pendingIce.length} ta ICE yuborilmoqda...`);
+    for (const icePayload of pendingIce) {
+      stompSendJson(SEND_DEST, icePayload);
+    }
+    pendingIce = [];
+    log("Buffered ICE yuborildi ✅");
+  }
+
+  setStatus("Taklif kutilmoqda...", "ok");
+}
+
+// ── Signal handler ────────────────────────────────────────
+async function handleSignal(payload) {
+  const t = payload.type;
+  log("SIGNAL IN ←", t);
+
+  if (t === "OFFER") {
+    // Boshqa browser yuborgan OFFER — ignore
+    log("⚠️ OFFER signal keldi — ignore (biz sender emasmiz)");
+    return;
+  }
+
+  if (t === "ANSWER") {
+      if (!pc) { log("❌ ANSWER keldi lekin pc yo'q!"); return; }
+      if (!payload.sdp) { log("❌ ANSWER da sdp yo'q"); return; }
+      
+      // PC wrong state bo'lsa — reset qilib qayta ulanamiz
+      if (pc.signalingState === "stable") {
+          log("⚠️ PC stable state — bu ANSWER bizniki emas, ignore");
+          return;
+      }
+      
+      try {
+          await pc.setRemoteDescription({ type: "answer", sdp: payload.sdp });
+          remoteSet = true;
+          log("Remote ANSWER o'rnatildi ✅");
+
+          // Buffer dagi server ICE larni endi qo'shamiz
+          if (pendingIceFromServer.length > 0) {
+            log(`Buffer dagi ${pendingIceFromServer.length} ta server ICE qo'shilmoqda...`);
+            for (const c of pendingIceFromServer) {
+              try {
+                await pc.addIceCandidate(c);
+                log("Buffered ICE added ✅");
+              } catch(e) {
+                log("Buffered ICE xato:", String(e));
+              }
+            }
+            pendingIceFromServer = [];
+          }
+    } catch (e) {
+      log("❌ setRemoteDescription xato:", String(e));
+    }
+    return;
+  }
+
+  if (t === "ICE_TO_WEB") {
+    if (!pc) { log("⚠️ ICE keldi lekin pc yo'q, skip"); return; }
+    const c = payload.candidate || {};
+    if (!c.candidate) { log("⚠️ ICE candidate string bo'sh"); return; }
+
+    const iceCandidate = {
+      candidate:     c.candidate,
+      sdpMid:        c.sdpMid,
+      sdpMLineIndex: c.sdpMLineIndex,
+    };
+
+    // ANSWER (setRemoteDescription) bo'lmagan bo'lsa buffer
+    if (!remoteSet) {
+      pendingIceFromServer.push(iceCandidate);
+      log("Server ICE bufferlandi (ANSWER hali kelmagan)");
+      return;
+    }
+
+    try {
+      await pc.addIceCandidate(iceCandidate);
+      log("ICE added ✅");
+    } catch (e) {
+      log("addIceCandidate xato:", String(e));
+    }
+    return;
+  }
+
+  log("⚠️ Noma'lum signal:", t);
+}
+
+// ── WS + SockJS ───────────────────────────────────────────
+function connectWs() {
+  const token  = document.getElementById("token").value.trim();
+  const vin    = document.getElementById("vin").value.trim();
+  const miniSid = document.getElementById("miniSid").value.trim();
+
+  if (!token)   { log("❌ TOKEN kiriting"); return; }
+  if (!vin)     { log("❌ VIN kiriting"); return; }
+  if (!miniSid) { log("⚠️ MiniPC Session ID yo'q — WS ulanadi, lekin call qila olmaysiz"); }
+
+  const serverId = genServerId();
+  webSid         = genSessionId(8);
+  const url      = `${WS_BASE}/${serverId}/${webSid}/websocket`;
+
+  log("WS URL:", url);
+  log("WEB SESSION_ID:", webSid);
+  setStatus("Ulanmoqda...", "idle");
+
+  ws = new WebSocket(url);
+
+  ws.onopen = () => {
+    log("WS OPEN ✅");
+    stompConnect();
+  };
+
+  ws.onmessage = async (ev) => {
+    const msg = ev.data;
+
+    if (msg === "o" || msg === "h") return;
+
+    if (typeof msg === "string" && msg.startsWith("c")) {
+      log("SockJS CLOSE:", msg);
+      return;
+    }
+
+    if (typeof msg === "string" && msg.startsWith("a")) {
+      let frames;
+      try {
+        frames = JSON.parse(msg.slice(1));
+      } catch (e) {
+        log("SockJS parse error:", String(e));
+        return;
+      }
+
+      for (const fr of frames) {
+        const { cmd, headers, body } = parseFrame(fr);
+
+        if (cmd === "CONNECTED") {
+          connected = true;
+          log("STOMP CONNECTED ✅");
+          setStatus("STOMP ulandi", "ok");
+
+          // Subscribe: o'z topicimizga
+          stompSubscribe(`/topic/signal/admin/${webSid}`, "sub-signal");
+          stompSubscribe(`/topic/error/admin/${webSid}`,  "sub-err");
+
+          log("✅ Endi '2) START CALL' ni bosing");
+          continue;
+        }
+
+        if (cmd === "ERROR") {
+          log("STOMP ERROR:", headers, body.slice(0, 300));
+          setStatus("STOMP xato", "err");
+          continue;
+        }
+
+        if (cmd === "MESSAGE") {
+          const dest = headers.destination || "";
+
+          if (dest.startsWith("/topic/signal/")) {
+            try {
+              const raw = JSON.parse(body);
+              // data wrapper ichidan olish
+              const payload = (raw && typeof raw === "object" && "data" in raw)
+                              ? raw.data : raw;
+
+              if (!payload || typeof payload !== "object") {
+                log("⚠️ Signal payload yaroqsiz:", payload);
+                continue;
+              }
+              await handleSignal(payload);
+            } catch (e) {
+              log("Signal JSON parse xato:", String(e), body.slice(0, 200));
+            }
+          } else if (dest.startsWith("/topic/error/")) {
+            log("ERROR TOPIC:", body.slice(0, 300));
+          } else {
+            log("MESSAGE other:", dest, body.slice(0, 150));
+          }
+          continue;
+        }
+
+        if (cmd) log("OTHER:", cmd, headers);
+      }
+    }
+  };
+
+  ws.onerror = (e) => {
+    log("WS ERROR:", e.message || String(e));
+    setStatus("WS xato", "err");
+  };
+  ws.onclose = (e) => {
+    connected = false;
+    log("WS YOPILDI — code:", e.code, "reason:", e.reason || "(yo'q)");
+    setStatus("Ulanmagan", "idle");
+  };
+}
+
+async function hangup() {
+  offerSent  = false;
+  pendingIce = [];
+  pendingIceFromServer = [];
+  remoteSet  = false;
+  try {
+    localStream?.getTracks().forEach(t => t.stop());
+    localStream = null;
+    pc?.close();
+    pc = null;
+    log("HANGUP ✅ — PC va mikrofon yopildi");
+    setStatus("Qo'ng'iroq yakunlandi", "idle");
+  } catch (e) {
+    log("hangup xato:", String(e));
+  }
+}
+
+// ── Buttons ───────────────────────────────────────────────
+document.getElementById("btnConnect").onclick = connectWs;
+document.getElementById("btnCall").onclick    = startCallSendOffer;
+document.getElementById("btnHangup").onclick  = hangup;
+</script>
+</body>
+</html>
